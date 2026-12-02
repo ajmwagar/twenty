@@ -26,7 +26,10 @@ import {
   MessageImportExceptionHandlerService,
   MessageImportSyncStep,
 } from 'src/modules/messaging/message-import-manager/services/messaging-import-exception-handler.service';
-import { MessagingMessagesImportService } from 'src/modules/messaging/message-import-manager/services/messaging-messages-import.service';
+import {
+  MessagingMessagesImportService,
+  type MessageBatchImportResult,
+} from 'src/modules/messaging/message-import-manager/services/messaging-messages-import.service';
 import {
   MessagingProcessFolderActionsService,
   type ProcessFolderActionsResult,
@@ -202,17 +205,6 @@ export class MessagingMessageListFetchService {
             }
           }
 
-          for (const messageList of messageLists) {
-            const { nextSyncCursor, folderId } = messageList;
-
-            await this.messagingCursorService.updateCursor(
-              freshMessageChannel,
-              nextSyncCursor,
-              workspaceId,
-              folderId,
-            );
-          }
-
           const fullSyncMessageChannelMessageAssociationsToDelete = isFullSync
             ? await this.computeFullSyncMessageChannelMessageAssociationsToDelete(
                 freshMessageChannel,
@@ -259,6 +251,11 @@ export class MessagingMessageListFetchService {
           );
 
           if (totalMessagesToImportCount === 0) {
+            await this.commitSyncCursors(
+              messageLists,
+              freshMessageChannel,
+              workspaceId,
+            );
             await this.messageChannelSyncStatusService.markAsMessageSyncCompleted(
               [freshMessageChannel.id],
               workspaceId,
@@ -289,14 +286,31 @@ export class MessagingMessageListFetchService {
             workspaceId,
           );
 
-          await this.messagingMessagesImportService.processMessageBatchImport(
-            {
-              ...freshMessageChannel,
-              syncStage: MessageChannelSyncStage.MESSAGES_IMPORT_SCHEDULED,
-            },
-            freshMessageChannel.connectedAccount,
-            workspaceId,
-          );
+          const importResult =
+            await this.messagingMessagesImportService.processMessageBatchImport(
+              {
+                ...freshMessageChannel,
+                syncStage: MessageChannelSyncStage.MESSAGES_IMPORT_SCHEDULED,
+              },
+              freshMessageChannel.connectedAccount,
+              workspaceId,
+            );
+
+          // The UID cursor is the durable checkpoint. Advance it only after
+          // the fetched messages were imported (or durably left in the import
+          // cache for the next batch). A crash or failed import must leave the
+          // previous cursor intact so the same UID range is replayed.
+          if (this.shouldCommitSyncCursors(importResult)) {
+            await this.commitSyncCursors(
+              messageLists,
+              freshMessageChannel,
+              workspaceId,
+            );
+          } else {
+            this.logger.warn(
+              `WorkspaceId: ${workspaceId}, MessageChannelId: ${freshMessageChannel.id} - Import result ${importResult}; keeping previous UID cursor for bounded replay`,
+            );
+          }
         } catch (error) {
           await this.messageImportErrorHandlerService.handleDriverException(
             error,
@@ -309,6 +323,27 @@ export class MessagingMessageListFetchService {
       authContext,
       { lite: true },
     );
+  }
+
+  private shouldCommitSyncCursors(
+    importResult: MessageBatchImportResult,
+  ): boolean {
+    return importResult === 'completed' || importResult === 'pending';
+  }
+
+  private async commitSyncCursors(
+    messageLists: Array<{ nextSyncCursor: string; folderId?: string }>,
+    messageChannel: MessageChannelEntity,
+    workspaceId: string,
+  ): Promise<void> {
+    for (const messageList of messageLists) {
+      await this.messagingCursorService.updateCursor(
+        messageChannel,
+        messageList.nextSyncCursor,
+        workspaceId,
+        messageList.folderId,
+      );
+    }
   }
 
   private async processPendingGroupEmailActions(

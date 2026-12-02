@@ -8,8 +8,6 @@ import { WorkspaceOrmManager } from 'src/engine/twenty-orm/workspace-orm.manager
 import { buildSystemAuthContext } from 'src/engine/twenty-orm/utils/build-system-auth-context.util';
 import { MessageChannelEntity } from 'src/engine/metadata-modules/message-channel/entities/message-channel.entity';
 import { isSyncCursorNewer } from 'src/modules/messaging/message-import-manager/utils/is-sync-cursor-newer.util';
-import { InjectWorkspaceScopedRepository } from 'src/engine/twenty-orm/workspace-scoped-repository/inject-workspace-scoped-repository.decorator';
-import { WorkspaceScopedRepository } from 'src/engine/twenty-orm/workspace-scoped-repository/workspace-scoped-repository';
 
 @Injectable()
 export class MessagingCursorService {
@@ -17,8 +15,6 @@ export class MessagingCursorService {
     private readonly workspaceOrmManager: WorkspaceOrmManager,
     @InjectRepository(MessageChannelEntity)
     private readonly messageChannelRepository: Repository<MessageChannelEntity>,
-    @InjectWorkspaceScopedRepository(MessageFolderEntity)
-    private readonly messageFolderRepository: WorkspaceScopedRepository<MessageFolderEntity>,
   ) {}
 
   public async updateCursor(
@@ -31,38 +27,46 @@ export class MessagingCursorService {
 
     await this.workspaceOrmManager.executeInWorkspaceContext(
       async () => {
-        if (!folderId) {
-          await this.messageChannelRepository.update(
-            { id: messageChannel.id, workspaceId },
-            {
+        await this.messageChannelRepository.manager.transaction(
+          async (manager) => {
+            const messageChannelReset = {
               throttleFailureCount: 0,
               throttleRetryAfter: null,
               syncStageStartedAt: null,
-              syncCursor: isSyncCursorNewer(
-                nextSyncCursor,
-                messageChannel.syncCursor,
-              )
-                ? nextSyncCursor
-                : messageChannel.syncCursor,
-            },
-          );
-        } else {
-          await this.messageFolderRepository.update(
-            workspaceId,
-            { id: folderId },
-            {
-              syncCursor: nextSyncCursor,
-            },
-          );
-          await this.messageChannelRepository.update(
-            { id: messageChannel.id, workspaceId },
-            {
-              throttleFailureCount: 0,
-              throttleRetryAfter: null,
-              syncStageStartedAt: null,
-            },
-          );
-        }
+            };
+
+            if (folderId) {
+              await manager.update(
+                MessageFolderEntity,
+                {
+                  id: folderId,
+                  workspaceId,
+                  messageChannelId: messageChannel.id,
+                },
+                { syncCursor: nextSyncCursor },
+              );
+              await manager.update(
+                MessageChannelEntity,
+                { id: messageChannel.id, workspaceId },
+                messageChannelReset,
+              );
+            } else {
+              await manager.update(
+                MessageChannelEntity,
+                { id: messageChannel.id, workspaceId },
+                {
+                  ...messageChannelReset,
+                  syncCursor: isSyncCursorNewer(
+                    nextSyncCursor,
+                    messageChannel.syncCursor,
+                  )
+                    ? nextSyncCursor
+                    : messageChannel.syncCursor,
+                },
+              );
+            }
+          },
+        );
       },
       authContext,
       { lite: true },

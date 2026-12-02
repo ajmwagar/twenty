@@ -32,6 +32,12 @@ import { MessagingMonitoringService } from 'src/modules/messaging/monitoring/ser
 import { type WorkspaceMemberWorkspaceEntity } from 'src/modules/workspace-member/standard-objects/workspace-member.workspace-entity';
 import { MessageChannelSyncStage } from 'twenty-shared/types';
 
+export type MessageBatchImportResult =
+  | 'completed'
+  | 'pending'
+  | 'failed'
+  | 'skipped';
+
 @Injectable()
 export class MessagingMessagesImportService {
   private readonly logger = new Logger(MessagingMessagesImportService.name);
@@ -60,7 +66,7 @@ export class MessagingMessagesImportService {
     connectedAccount: ConnectedAccountEntity,
     workspaceId: string,
     batchSize?: number,
-  ) {
+  ): Promise<MessageBatchImportResult> {
     let messageIdsToFetch: string[] = [];
 
     const messagesGetBatchSize =
@@ -69,14 +75,14 @@ export class MessagingMessagesImportService {
 
     const authContext = buildSystemAuthContext(workspaceId);
 
-    await this.workspaceOrmManager.executeInWorkspaceContext(
+    return await this.workspaceOrmManager.executeInWorkspaceContext(
       async () => {
         try {
           if (
             messageChannel.syncStage !==
             MessageChannelSyncStage.MESSAGES_IMPORT_SCHEDULED
           ) {
-            return;
+            return 'skipped';
           }
 
           await this.messagingMonitoringService.track({
@@ -110,10 +116,12 @@ export class MessagingMessagesImportService {
               workspaceId,
             );
 
-            return await this.trackMessageImportCompleted(
+            await this.trackMessageImportCompleted(
               messageChannel,
               workspaceId,
             );
+
+            return 'completed';
           }
 
           const allMessages =
@@ -241,10 +249,12 @@ export class MessagingMessagesImportService {
             );
           }
 
-          return await this.trackMessageImportCompleted(
+          await this.trackMessageImportCompleted(
             messageChannel,
             workspaceId,
           );
+
+          return isLastBatch ? 'completed' : 'pending';
         } catch (error) {
           this.logger.error(
             `WorkspaceId: ${workspaceId}, MessageChannelId: ${messageChannel.id} - Error (${error.code}) importing messages: ${error.message}`,
@@ -261,10 +271,12 @@ export class MessagingMessagesImportService {
             workspaceId,
           );
 
-          return await this.trackMessageImportCompleted(
+          await this.trackMessageImportCompleted(
             messageChannel,
             workspaceId,
           );
+
+          return 'failed';
         }
       },
       authContext,
